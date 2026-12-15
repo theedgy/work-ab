@@ -8,7 +8,7 @@ using Rezerwo.Finance.Weeks;
 namespace Rezerwo.Api.Rooms;
 
 [ApiController, Route("rooms")]
-public class RoomsController(Db db) : ControllerBase
+public class RoomsController(Db db, TimeProvider time) : ControllerBase
 {
     [HttpGet]
     public async Task<IEnumerable<Room>> List(
@@ -18,10 +18,24 @@ public class RoomsController(Db db) : ControllerBase
     {
         await using var c = db.Open();
         var rows = await c.QueryAsync<RoomRow>(
-            "SELECT id,office_id,name,capacity,hourly_rate_minor,equipment,is_active "
-                + "FROM rooms WHERE (@officeId IS NULL OR office_id=@officeId) AND is_active=1",
+            "SELECT r.id,r.office_id,r.name,r.capacity,r.hourly_rate_minor,r.equipment,r.is_active,"
+                + "o.time_zone FROM rooms r JOIN offices o ON o.id=r.office_id "
+                + "WHERE (@officeId IS NULL OR r.office_id=@officeId) AND r.is_active=1",
             new { officeId }
         );
+        var counts = new Dictionary<int, int>();
+        foreach (var zoneId in rows.Select(r => r.time_zone).Distinct())
+        {
+            var (start, end) = WeekBoundsUtc(time.GetUtcNow(), TimeZoneInfo.FindSystemTimeZoneById(zoneId));
+            var zoneCounts = await c.QueryAsync<(int room_id, int count)>(
+                "SELECT room_id, COUNT(*) FROM bookings WHERE status='confirmed' "
+                    + "AND starts_at_utc >= @start AND starts_at_utc < @end GROUP BY room_id",
+                new { start, end }
+            );
+            var zoneRooms = rows.Where(r => r.time_zone == zoneId).Select(r => r.id).ToHashSet();
+            foreach (var (roomId, count) in zoneCounts.Where(x => zoneRooms.Contains(x.room_id)))
+                counts[roomId] = count;
+        }
         return rows.Select(r => new
             {
                 r,
@@ -39,8 +53,19 @@ public class RoomsController(Db db) : ControllerBase
                 r.r.capacity,
                 r.r.hourly_rate_minor,
                 r.Equipment.Length > 0 ? r.Equipment : null,
-                r.r.is_active != 0
+                r.r.is_active != 0,
+                counts.GetValueOrDefault(r.r.id)
             ));
+    }
+
+    // FinanceWeek.LocalDay returns the calendar day, so before 06:00 on Monday step back into the previous week.
+    private static (DateTime Start, DateTime End) WeekBoundsUtc(DateTimeOffset now, TimeZoneInfo zone)
+    {
+        var day = FinanceWeek.LocalDay(now, zone);
+        if (day.DayOfWeek == DayOfWeek.Monday && TimeZoneInfo.ConvertTime(now, zone).TimeOfDay < TimeSpan.FromHours(6))
+            day = day.AddDays(-1);
+        var (localStart, localEnd) = FinanceWeek.Bounds(day, zone);
+        return (TimeZoneInfo.ConvertTimeToUtc(localStart, zone), TimeZoneInfo.ConvertTimeToUtc(localEnd, zone));
     }
 
     [HttpGet("{id:int}/availability")]
@@ -82,5 +107,6 @@ file sealed record RoomRow(
     int capacity,
     int hourly_rate_minor,
     string? equipment,
-    int is_active
+    int is_active,
+    string time_zone
 );
